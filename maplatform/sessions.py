@@ -11,6 +11,7 @@ import re
 import time
 
 from .domain import AGENTS, PlatformError, Policy, dumps, new_id
+from .execution import task_execution_states, summarize_tests, summarize_acceptance
 from .store import _text, workflow_scope
 
 
@@ -27,7 +28,10 @@ EXECUTION_BOUNDARY = (
     "the workflow ended and its declared acceptance checks passed; it does not establish "
     "that the user's substantive goal was met. Successful web requests do not establish "
     "source relevance, freshness, or factual correctness. Inspect the public answer and "
-    "its evidence before claiming success or diagnosing a missing capability."
+    "its evidence before claiming success or diagnosing a missing capability. Historical failures "
+    "remain counted after explicit replacement; unresolved means no completed replacement is "
+    "recorded. Test counts describe executions, not distinct suites or complete coverage; a "
+    "successful tool invocation alone does not establish a passing test."
 )
 
 
@@ -81,23 +85,37 @@ class SessionService:
         """Expose lifecycle evidence, never descendant goals, results or snapshots."""
         workflow = conn.execute("SELECT status FROM workflows WHERE id=?", (workflow_id,)).fetchone()
         tasks = {"total": 0, "completed": 0, "failed": 0, "cancelled": 0,
-                 "timed_out": 0, "active": 0, "failed_children": 0, "cancelled_children": 0}
+                 "timed_out": 0, "active": 0, "failed_children": 0, "cancelled_children": 0,
+                 "recovered_failures": 0, "recovering_failures": 0, "unresolved_failures": 0,
+                 "unresolved_failed_children": 0, "repairing": 0, "retrying": 0,
+                 "completed_after_recovery": 0, "repair_attempts": 0, "retry_attempts": 0}
         errors = set()
         def error_code(value):
             # Store.error may also contain operator prose. Forward only code-shaped
             # diagnostics, never arbitrary private error text.
             if isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value):
                 errors.add(value)
-        for row in conn.execute("SELECT parent_id,status,error FROM tasks WHERE workflow_id=?", (workflow_id,)):
+        recovery = task_execution_states(conn, workflow_id)
+        for row in conn.execute("SELECT id,parent_id,status,error,repairs,retries FROM tasks WHERE workflow_id=?", (workflow_id,)):
             tasks["total"] += 1
             state = row["status"].lower()
             tasks[state if state in {"completed", "failed", "cancelled", "timed_out"} else "active"] += 1
             if row["parent_id"] is not None:
                 tasks["failed_children"] += row["status"] in {"FAILED", "TIMED_OUT"}
                 tasks["cancelled_children"] += row["status"] == "CANCELLED"
+            phase = recovery[row["id"]]["state"]
+            key = {"recovered": "recovered_failures", "recovering": "recovering_failures",
+                   "unresolved": "unresolved_failures", "repairing": "repairing", "retrying": "retrying",
+                   "completed_after_recovery": "completed_after_recovery"}.get(phase)
+            if key:
+                tasks[key] += 1
+            tasks["unresolved_failed_children"] += row["parent_id"] is not None and phase == "unresolved"
+            tasks["repair_attempts"] += row["repairs"]
+            tasks["retry_attempts"] += row["retries"]
             error_code(row["error"])
         web = {"total": 0, "succeeded": 0, "failed": 0, "unknown": 0, "running": 0}
-        for row in conn.execute("SELECT tool_name,status,error FROM operations WHERE workflow_id=?", (workflow_id,)):
+        operations = [dict(row) for row in conn.execute("SELECT tool_name,status,error,result_json FROM operations WHERE workflow_id=?", (workflow_id,))]
+        for row in operations:
             error_code(row["error"])
             if row["tool_name"] in {"search_web", "fetch_web"}:
                 web["total"] += 1
@@ -105,7 +123,8 @@ class SessionService:
         for row in conn.execute("SELECT error FROM llm_calls WHERE workflow_id=? AND error IS NOT NULL", (workflow_id,)):
             error_code(row["error"])
         return {"source": "server_execution_records", "lifecycle_status": workflow["status"],
-                "tasks": tasks, "web": web, "error_codes": sorted(errors),
+                "tasks": tasks, "web": web, "tests": summarize_tests(operations),
+                "acceptance": summarize_acceptance(conn, workflow_id), "error_codes": sorted(errors),
                 "verification_boundary": EXECUTION_BOUNDARY}
 
     def execution_summary(self, session_id, workflow_id, user_id="human:local"):
@@ -178,7 +197,7 @@ class SessionService:
                 if artifact_id is None:
                     artifact_id = new_id("artifact")
                     copied[key] = artifact_id
-                    conn.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    conn.execute("INSERT INTO artifacts (id,workflow_id,task_id,owner,name,sha256,media_type,content,grantees_json,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
                                  (artifact_id, wf["id"], wf["root_task_id"], owner, old["name"], old["sha256"], old["media_type"], content, dumps(grants), time.time()))
                 item = {"source_artifact_id": old_id, "source_workflow_id": old["workflow_id"], "artifact_id": artifact_id,
                         "name": old["name"], "sha256": old["sha256"], "grantees": grants}

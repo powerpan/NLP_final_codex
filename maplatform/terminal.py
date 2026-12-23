@@ -20,6 +20,7 @@ import time
 from .domain import AGENTS, TERMINAL, PlatformError, Policy
 from .runtime import Runtime
 from .sessions import SessionService
+from .execution import acceptance_outcome, blackbox_counts, command_outcome, task_execution_states
 from .accounting import summarize_usage
 from .terminal_markdown import safe_text, render_markdown, clip_fragments
 
@@ -57,14 +58,93 @@ def lifecycle_text(status):
     return "流程結束（COMPLETED）" if status == "COMPLETED" else status
 
 
+def failure_counts_text(tasks):
+    historical = tasks["failed"] + tasks["timed_out"]
+    return (f"歷史任務失敗／逾時 {historical}（已替代恢復 {tasks.get('recovered_failures', 0)}／"
+            f"替代中 {tasks.get('recovering_failures', 0)}／未解決 {tasks.get('unresolved_failures', historical)}）")
+
+
+def task_state_text(task, recovery):
+    state = recovery.get("state")
+    original = lifecycle_text(task["status"])
+    if state == "recovered":
+        return f"歷史 {original} · 已由替代任務恢復"
+    if state == "recovering":
+        return f"歷史 {original} · 替代任務執行中"
+    if state == "unresolved":
+        return f"{original} · 未解決／未確認恢復"
+    if state == "repairing":
+        return f"修復中 · {original}"
+    if state == "retrying":
+        return f"重試中 · {original}"
+    if state == "completed_after_recovery":
+        return f"{original} · 已經修復／重試"
+    return original
+
+
+def operation_text(operation):
+    name, status = operation["tool_name"], operation["status"]
+    if name not in {"run_tests", "run_code", "run_artifact_cases"}:
+        return f"{name} · {status}"
+    outcome = command_outcome(operation)
+    label = "命令" if name == "run_code" else "測試"
+    suffix = {"passed": f"{label}通過", "failed": f"{label}不通過",
+              "tool_failed": "工具執行失敗", "unknown": f"{label}結果未知",
+              "running": "執行中"}[outcome["outcome"]]
+    detail = f"exit {outcome['exit_code']}" if outcome["exit_code"] is not None else status
+    counts = blackbox_counts(operation)
+    cases = f" · 案例 {counts['passed']}/{counts['total']} 通過" if counts else ""
+    return f"{name} · {suffix}（{detail}）" + cases
+
+
+def task_error_text(task, recovery):
+    error = task.get("error") or ""
+    prefix = "歷史原因：" if recovery.get("state") in {"recovered", "completed_after_recovery"} else "原因："
+    if error.startswith("ACCEPTANCE_FAILED: "):
+        try:
+            feedback = json.loads(error.removeprefix("ACCEPTANCE_FAILED: "))
+            failures = feedback.get("failures", []) if isinstance(feedback, dict) else []
+            codes = [str(check.get("code", "ACCEPTANCE_FAILED")) for check in failures if isinstance(check, dict)]
+            error = "驗收未通過：" + ", ".join(dict.fromkeys(codes)) if codes else "ACCEPTANCE_FAILED"
+        except (ValueError, TypeError):
+            error = "ACCEPTANCE_FAILED"
+    return prefix + safe_text(error)[:200] + ("…（/focus 查看驗收記錄）" if len(error) > 200 else "")
+
+
+def acceptance_text(payload, *, details=False):
+    outcome, configured = acceptance_outcome(payload)
+    state = {"passed": "通過", "failed": "未通過", "unconfigured": "未設定", "unknown": "結果未知"}[outcome]
+    text = f"宣告驗收 {configured} 項 · {state}"
+    if details:
+        try:
+            data = json.loads(payload) if isinstance(payload, str) else payload
+            for check in data.get("criteria", []):
+                if isinstance(check, dict) and check.get("status") == "failed":
+                    text += f"\n    {check.get('kind', '?')} → {check.get('target', '?')} · {check.get('code', 'ACCEPTANCE_FAILED')}"
+            for error in data.get("output_errors", [])[:3]:
+                text += "\n    " + safe_text(str(error))[:200]
+        except (ValueError, TypeError, AttributeError):
+            pass
+    return text
+
+
 def execution_summary_text(summary):
     """Render server counts without interpreting an agent's natural-language answer."""
     tasks, web = summary["tasks"], summary["web"]
     lines = [f"執行記錄 · {lifecycle_text(summary['lifecycle_status'])}",
              f"任務完成 {tasks['completed']}/{tasks['total']} · 失敗 {tasks['failed']} · 逾時 {tasks['timed_out']} · 取消 {tasks['cancelled']}",
              f"網頁請求成功 {web['succeeded']} · 失敗 {web['failed']} · 結果未知 {web['unknown']} · 執行中 {web['running']}"]
-    if tasks["failed_children"]:
-        lines.append("含失敗子任務／請核對交付。")
+    lines.append(failure_counts_text(tasks))
+    lines.append(f"修復中 {tasks.get('repairing', 0)} · 重試中 {tasks.get('retrying', 0)} · 修復／重試後完成 {tasks.get('completed_after_recovery', 0)}")
+    if tasks.get("unresolved_failed_children", tasks["failed_children"]):
+        lines.append("含失敗子任務／請核對交付（尚未解決或缺少明確恢復記錄）。")
+    tests = summary.get("tests", {})
+    if tests.get("total"):
+        lines.append(f"測試執行 {tests['total']} 次 · 通過 {tests['passed']} · 不通過 {tests['failed']} · 結果未知 {tests['unknown']} · 工具失敗 {tests['tool_failed']} · 執行中 {tests['running']}")
+        lines.append("測試按執行次數計算；不通過保留為歷史記錄，不代表最終版本仍有錯，也不能由後來通過推定已全部修好。")
+    acceptance = summary.get("acceptance", {})
+    if acceptance.get("total"):
+        lines.append(f"宣告驗收執行 {acceptance['total']} 次 · 通過 {acceptance['passed']} · 歷史未通過 {acceptance['failed']} · 未設定 {acceptance['unconfigured']} · 未知 {acceptance['unknown']}")
     if tasks["cancelled_children"]:
         lines.append("含取消子任務／請核對交付。")
     if summary["error_codes"]:
@@ -336,17 +416,27 @@ class TerminalController:
         policy = json.loads(wf["policy_json"])
         execution = self.sessions.execution_summary(self.session["id"], wf["id"])
         web, task_counts = execution["web"], execution["tasks"]
-        warning = (" · 含失敗子任務／請核對交付" if task_counts["failed_children"] else
+        warning = (" · 含失敗子任務／請核對交付" if task_counts["unresolved_failed_children"] else
+                   " · 替代任務執行中" if task_counts["recovering_failures"] else
                    " · 含取消子任務／請核對交付" if task_counts["cancelled_children"] else
                    " · 未判定需求達成" if wf["status"] == "COMPLETED" else "")
-        return (f"{lifecycle_text(wf['status'])}{warning} · 模型 {len(calls)}/{wf['max_calls']} 次 · 任務 {task_counts['total']}/{wf['max_tasks']}（完成 {task_counts['completed']}／失敗 {task_counts['failed']}／逾時 {task_counts['timed_out']}／取消 {task_counts['cancelled']}）"
+        return (f"{lifecycle_text(wf['status'])}{warning} · 模型 {len(calls)}/{wf['max_calls']} 次 · 任務 {task_counts['total']}/{wf['max_tasks']}（完成 {task_counts['completed']}／取消 {task_counts['cancelled']}） · {failure_counts_text(task_counts)}"
+                f" · 修復中 {task_counts['repairing']}／重試中 {task_counts['retrying']}"
                 f" · 網頁 {web['total']}/{policy.get('max_web_requests', 20)} 次（成功 {web['succeeded']}／失敗 {web['failed']}／未知 {web['unknown']}） · token {tokens if tokens is not None else '未知'}" + token_detail + cache_detail
+                + (f" · 測試通過 {execution['tests']['passed']}／歷史不通過 {execution['tests']['failed']}／未知 {execution['tests']['unknown']}／工具失敗 {execution['tests']['tool_failed']}" if execution["tests"]["total"] else "")
                 + (f"（{len(calls)-known} 次用量未知）" if known < len(calls) else "")
                 + (" · 錯誤碼 " + ", ".join(execution["error_codes"]) if execution["error_codes"] else "")
                 + (f" · 剩餘 {max(0, int(wf['deadline']-time.time()))} 秒" if wf["status"] == "OPEN" else ""))
 
+    def recovery_states(self, rows):
+        if not rows:
+            return {}
+        with self.store.tx() as conn:
+            return task_execution_states(conn, rows[0]["workflow_id"])
+
     def tree_text(self):
         rows = self.tasks()
+        recovery = self.recovery_states(rows)
         result = ["AGENTS · /focus ID 查看詳情", "狀態表示執行進度，交付仍需核對。"]
         children = {}
         for row in rows:
@@ -354,15 +444,21 @@ class TerminalController:
         def visit(parent, prefix=""):
             for task in children.get(parent, []):
                 mark = {"COMPLETED": "■", "FAILED": "!", "CANCELLED": "×", "TIMED_OUT": "!", "WAITING": "◌", "RUNNING": "●"}.get(task["status"], "·")
-                result.append(f"{prefix}{mark} {task['owner'] or 'routing'} · {task['kind']} · {lifecycle_text(task['status'])}\n{prefix}  {task['id'][:16]}")
-                operation = self.store.one("SELECT tool_name,status FROM operations WHERE task_id=? ORDER BY created DESC,id DESC LIMIT 1", (task["id"],))
+                result.append(f"{prefix}{mark} {task['owner'] or 'routing'} · {task['kind']} · {task_state_text(task, recovery.get(task['id'], {}))}\n{prefix}  {task['id'][:16]}")
+                replacement_id = recovery.get(task["id"], {}).get("replacement_task_id")
+                if replacement_id:
+                    result.append(f"{prefix}  替代任務：{replacement_id[:16]}")
+                operation = self.store.one("SELECT tool_name,status,result_json FROM operations WHERE task_id=? ORDER BY created DESC,id DESC LIMIT 1", (task["id"],))
                 if operation:
-                    result.append(f"{prefix}  {operation['tool_name']} · {operation['status']}")
+                    result.append(f"{prefix}  {operation_text(operation)}")
+                checked = self.store.one("SELECT payload_json FROM events WHERE task_id=? AND type='AcceptanceChecked' ORDER BY id DESC LIMIT 1", (task["id"],))
+                if checked:
+                    result.append(f"{prefix}  {acceptance_text(checked['payload_json'])}")
                 waits = self.store.all("SELECT kind FROM waits WHERE task_id=? AND status='OPEN'", (task["id"],))
                 if waits:
                     result.append(f"{prefix}  等待：" + ", ".join(dict.fromkeys(w['kind'] for w in waits)))
                 if task.get("error"):
-                    result.append(f"{prefix}  {task['error']}")
+                    result.append(f"{prefix}  {task_error_text(task, recovery.get(task['id'], {}))}")
                 visit(task["id"], prefix + "  └─")
         visit(None)
         return safe_text("\n".join(result))
@@ -400,14 +496,18 @@ class TerminalController:
                     literal("產物：" + ", ".join(entry["artifact_ids"]))
                 if entry.get("execution_summary"):
                     literal(execution_summary_text(entry["execution_summary"]), "")
-        for task in self.tasks():
+        tasks = self.tasks()
+        recovery = self.recovery_states(tasks)
+        for task in tasks:
             if self.focus and self.focus != task["id"]:
                 continue
             if self.focus:
-                literal(f"{task['owner']} · {task['kind']} · {lifecycle_text(task['status'])}", task["id"],
+                literal(f"{task['owner']} · {task['kind']} · {task_state_text(task, recovery.get(task['id'], {}))}", task["id"],
                         f"父任務：{task['parent_id'] or 'root'}", "任務：" + task["goal"], "")
-                ops = self.store.all("SELECT tool_name,status,error FROM operations WHERE task_id=? ORDER BY created", (task["id"],))
-                literal(*(f"  {op['tool_name']} · {op['status']} {op['error'] or ''}" for op in ops))
+                ops = self.store.all("SELECT tool_name,status,error,result_json FROM operations WHERE task_id=? ORDER BY created", (task["id"],))
+                literal(*(f"  {operation_text(op)} {op['error'] or ''}" for op in ops))
+                checked = self.store.all("SELECT payload_json FROM events WHERE task_id=? AND type='AcceptanceChecked' ORDER BY id", (task["id"],))
+                literal(*(f"  {acceptance_text(item['payload_json'], details=True)}" for item in checked))
                 if task["result_json"]:
                     result = json.loads(task["result_json"])
                     literal("")
@@ -421,7 +521,7 @@ class TerminalController:
                 markdown(draft["text"] or ("正在思考…" if draft["reasoning"] else "等待模型輸出…"))
                 literal("")
             if task["status"] in ("FAILED", "CANCELLED", "TIMED_OUT"):
-                literal(f"{task['owner']} · {task['status']} · {task['error'] or ''}")
+                literal(f"{task['owner']} · {task_state_text(task, recovery.get(task['id'], {}))} · {task['error'] or ''}")
         if not lines:
             literal("MULTI AGENT", "", "在一個終端裡規劃、委派、審查和交付。", "",
                     "主對話在左側，父子任務樹在右側。", "Agent 提問和操作審批會顯示在輸入框上方。", "", "輸入 /help 查看指令。")

@@ -225,7 +225,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.sessions = SessionService(self.store)
         self.assertEqual(self.store.one("SELECT * FROM workflows WHERE id=?", (wf["id"],))["status"], "OPEN")
-        self.assertEqual(self.store.one("PRAGMA user_version")["user_version"], 2)
+        self.assertEqual(self.store.one("PRAGMA user_version")["user_version"], 3)
         self.assertEqual(self.sessions.create()["turn_count"], 0)
 
     async def test_public_artifact_copy_has_new_id_checksum_and_usable_grants(self):

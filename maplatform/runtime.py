@@ -9,7 +9,9 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 
 from .domain import AGENTS, TERMINAL, Policy, PlatformError, digest, dumps, new_id
+from .artifact_access import artifact_read_allowed
 from .store import workflow_scope
+from .acceptance import ACCEPTANCE, artifact_evidence, check_artifact_reviewed, check_command, check_text_criterion, resolve_case_arguments, validate_acceptance
 
 
 def function(name, description, properties, required=()):
@@ -20,24 +22,12 @@ def function(name, description, properties, required=()):
 
 S = {"type": "string"}
 STRINGS = {"type": "array", "items": S}
-ACCEPTANCE = {"type": "array", "maxItems": 16, "items": {"type": "object", "oneOf": [
-    {"type": "object", "properties": {"kind": {"type": "string", "enum": ["nonempty"]}},
-     "required": ["kind"], "additionalProperties": False},
-    {"type": "object", "properties": {"kind": {"type": "string", "enum": ["contains"]},
-                                       "text": {"type": "string", "minLength": 1}},
-     "required": ["kind", "text"], "additionalProperties": False},
-    {"type": "object", "properties": {"kind": {"type": "string", "enum": ["artifact"]}, "name": S},
-     "required": ["kind"], "additionalProperties": False},
-    {"type": "object", "properties": {"kind": {"type": "string", "enum": ["command"]},
-                                       "argv": {"type": "array", "items": S, "minItems": 3,
-                                                "description": "Must start with ['python', '-m', 'unittest']; remaining arguments select tests."},
-                                       "expect_exit_code": {"type": "integer", "default": 0}},
-     "required": ["kind", "argv"], "additionalProperties": False},
-]}, "description": "Use only these four criterion shapes. contains requires text, not note. Coding/testing tasks require a command criterion; research/review may use nonempty or artifact."}
 COORDINATION = [
     function("delegate_task", "Delegate bounded work; omit target to negotiate with capable candidates.",
              {"goal": S, "required_capabilities": STRINGS, "target_agent": S,
-              "input_artifact_ids": STRINGS, "acceptance": ACCEPTANCE},
+              "input_artifact_ids": STRINGS, "input_execution_artifact_ids": STRINGS,
+              "supersedes_task_id": {"type": "string", "description": "Explicitly replace a FAILED/TIMED_OUT direct child; retains its history and tracks recovery. Omit for new work."},
+              "acceptance": ACCEPTANCE},
              ("goal", "required_capabilities", "acceptance")),
     function("ask_agent", "Ask a peer for a read-only REPLY, not WORK. REPLY cannot delegate, ask humans, import artifacts, write files, or publish artifacts. Use delegate_task for those actions, even if that peer has them in WORK.",
              {"target_agent": S, "question": S}, ("target_agent", "question")),
@@ -132,39 +122,14 @@ def validate_coordination(name, args):
             raise PlatformError("INVALID_ARGUMENTS", f"Invalid {key}")
         if typ == "array" and (not isinstance(value, list) or len(value) > 32):
             raise PlatformError("INVALID_ARGUMENTS", f"Invalid {key}")
-        if key in ("required_capabilities", "input_artifact_ids") and any(not isinstance(v, str) for v in value):
+        if key in ("required_capabilities", "input_artifact_ids", "input_execution_artifact_ids") and any(not isinstance(v, str) for v in value):
             raise PlatformError("INVALID_ARGUMENTS", f"Invalid {key}")
     if args.get("target_agent") is not None and args["target_agent"] not in AGENTS:
         raise PlatformError("UNKNOWN_AGENT", "Unknown target agent")
     if name == "delegate_task":
         validate_acceptance(args["acceptance"])
-        if set(args["required_capabilities"]) & {"coding", "testing"} and not any(c["kind"] == "command" for c in args["acceptance"]):
-            raise PlatformError("INVALID_ACCEPTANCE", "Code and test tasks require an executable command criterion")
-
-
-def validate_acceptance(criteria):
-    if not isinstance(criteria, (list, tuple)) or len(criteria) > 16:
-        raise PlatformError("INVALID_ACCEPTANCE", "Acceptance must contain at most 16 criteria")
-    for c in criteria:
-        if not isinstance(c, dict) or c.get("kind") not in {"nonempty", "contains", "artifact", "command"}:
-            raise PlatformError("INVALID_ACCEPTANCE", "Supported criteria: nonempty, contains, artifact, command")
-        kind = c["kind"]
-        allowed = {"nonempty": {"kind"}, "contains": {"kind", "text"},
-                   "artifact": {"kind", "name"}, "command": {"kind", "argv", "expect_exit_code"}}[kind]
-        if set(c) - allowed:
-            raise PlatformError("INVALID_ACCEPTANCE", "Unknown criterion fields")
-        if kind == "contains" and (not isinstance(c.get("text"), str) or not c["text"]):
-            raise PlatformError("INVALID_ACCEPTANCE", "contains needs text")
-        if kind == "artifact" and "name" in c and not isinstance(c["name"], str):
-            raise PlatformError("INVALID_ACCEPTANCE", "Artifact name must be text")
-        if kind == "command":
-            a = c.get("argv")
-            if not isinstance(a, list) or not a or any(not isinstance(x, str) for x in a):
-                raise PlatformError("INVALID_ACCEPTANCE", "Command requires argv")
-            if a[:3] != ["python", "-m", "unittest"]:
-                raise PlatformError("INVALID_ACCEPTANCE", "Acceptance uses python -m unittest only")
-            if type(c.get("expect_exit_code", 0)) is not int:
-                raise PlatformError("INVALID_ACCEPTANCE", "Invalid expected exit code")
+        if set(args["required_capabilities"]) & {"coding", "testing"} and not any(c["kind"] in {"command", "artifact_cases"} for c in args["acceptance"]):
+            raise PlatformError("INVALID_ACCEPTANCE", "Code and test tasks require command or artifact_cases executable evidence")
 
 
 class Runtime:
@@ -207,6 +172,12 @@ class Runtime:
             return []
         spec = AGENTS[task["owner"]]
         base = self.gateway.schemas(spec, task["kind"])
+        if json.loads(task.get("input_execution_artifacts_json", "[]")):
+            # Black-box reviewers receive only declared inputs and no route to
+            # ask the implementation author or retrieve prior private memory.
+            allowed = {"read_artifact", "read_delivery_evidence", "publish_text_artifact",
+                       "run_artifact_cases", "list_files", "read_file", "write_file", "publish_artifact", "import_artifact", "run_tests"}
+            return [s for s in base if s["function"]["name"] in allowed]
         # REPLY is intentionally a read-only, bounded leaf run.
         if task["kind"] == "REPLY":
             return base
@@ -243,8 +214,28 @@ class Runtime:
             f"Peer capabilities are in SERVER_TASK_CONTEXT. Task kind: {task['kind']}. "
             "REPLY tasks cannot delegate or ask agents/humans and have read-only tools."
         )
+        instructions += (
+            " Acceptance targets are explicit: summary_contains checks the final summary; artifact_contains checks a named published file. "
+            "Legacy contains checks only summary, never file content. Do not impose conflicting final-summary instructions. "
+            "Code verification must execute tests with nonzero test counts, including independent suites; artifact_cases verifies immutable published code. "
+            "Before declaring an integrated PASS, read_artifact on the important specifications and review reports and read_delivery_evidence for the executable checks. "
+            "Compare normative rules, examples, undefined-behavior clauses and test IDs; record each contradiction, its effect, chosen assumption and decision owner. "
+            "Check interface field names and missing-value behavior as part of the contract. A reviewer must derive expected results from the declared contract, "
+            "not infer a new contract from implementation behavior. Changing or dropping a failing case requires a cited rule or an explicit parent decision; "
+            "preserve the original failure and explain the change. Escalate unresolved contract gaps in the review report; an assumption-based pass is not a complete contract pass. "
+            "A green test suite does not resolve contradictory requirements. If instructed not to ask, document a justified decision or qualify the verdict. "
+            "Verify report claims about task hierarchy, test counts and web completeness against server evidence, not a child's prose. "
+            "Separate executed cases from distinct inputs. Web preview/page truncation is not stored-result loss: check stored_result_truncated, returned_result_count and next_offset; "
+            "read the remaining saved pages when needed instead of repeating network calls. Quote the applicable contract rule before claiming it is missing or undefined. "
+            "Use publish_text_artifact with source_artifact_ids for your own integration report instead of delegating pure copying/publication. "
+            "Keep final summaries concise; avoid repeating full artifacts. Batch independent tools/delegations for parallel work. "
+            "If replacing a failed child, set supersedes_task_id; successful replacements do not erase the original failure. "
+            "For blind review, grant implementation execution_grantees only, declare input_execution_artifact_ids when delegating, "
+            "and use run_artifact_cases with independently authored JSON cases. Do not import implementation source into the reviewer's workspace."
+        )
         context = {"goal": task["goal"], "acceptance": json.loads(task["acceptance_json"]),
-                   "input_artifact_ids": json.loads(task["input_artifacts_json"])}
+                   "input_artifact_ids": json.loads(task["input_artifacts_json"]),
+                   "input_execution_artifact_ids": json.loads(task.get("input_execution_artifacts_json", "[]"))}
         # The model gets only messages for which its server-side identity is a participant.
         messages = []
         conversations = self.store.all("SELECT DISTINCT c.* FROM conversations c JOIN messages m ON m.conversation_id=c.id WHERE m.workflow_id=?", (task["workflow_id"],))
@@ -267,14 +258,18 @@ class Runtime:
             memory_sql += " AND workflow_id NOT IN (SELECT workflow_id FROM session_turns)"
         memories = self.store.all(memory_sql + " ORDER BY created DESC LIMIT 4", memory_params)
         context["private_memory"] = [m["text"] for m in memories]
+        if context["input_execution_artifact_ids"]:
+            context["black_box_review"] = True
+            context["private_memory"] = []
+            context["authorized_messages"] = []
+            context.pop("session", None)
         deduplicate_private_memory(context)
         return [{"role": "system", "content": instructions}, {"role": "user", "content": dumps(context)}]
 
     def accessible_artifacts(self, task):
         """Bounded caller-authorized metadata; an ID reference never grants access."""
-        rows = self.store.all("SELECT id,name,owner,task_id,grantees_json FROM artifacts WHERE workflow_id=? ORDER BY created DESC,id DESC", (task["workflow_id"],))
-        allowed = [a for a in rows if (a["task_id"] == task["id"] and a["owner"] == task["owner"]
-                                     or task["owner"] in json.loads(a["grantees_json"]))]
+        rows = self.store.all("SELECT id,workflow_id,name,owner,task_id,grantees_json FROM artifacts WHERE workflow_id=? ORDER BY created DESC,id DESC", (task["workflow_id"],))
+        allowed = [a for a in rows if artifact_read_allowed(task, a)]
         items = []
         for artifact in allowed:
             item = {"artifact_id": artifact["id"], "owner": artifact["owner"]}
@@ -299,9 +294,8 @@ class Runtime:
         projected = copy.deepcopy(result)
         delivered, metadata = [], []
         for aid in ids:
-            artifact = self.store.one("SELECT id,name,owner,task_id,grantees_json FROM artifacts WHERE id=? AND workflow_id=?", (aid, task["workflow_id"]))
-            if artifact is None or not (artifact["task_id"] == task["id"] and artifact["owner"] == task["owner"]
-                                       or task["owner"] in json.loads(artifact["grantees_json"])):
+            artifact = self.store.one("SELECT id,workflow_id,name,owner,task_id,grantees_json FROM artifacts WHERE id=? AND workflow_id=?", (aid, task["workflow_id"]))
+            if not artifact_read_allowed(task, artifact):
                 continue
             delivered.append(aid)
             item = {"artifact_id": aid, "owner": artifact["owner"]}
@@ -381,6 +375,7 @@ class Runtime:
         web_messages = []
         known_web_operations = set()
         seen_views = {}
+        latest_page = None
         for message in prepared:
             if message.get("role") != "tool":
                 continue
@@ -413,20 +408,29 @@ class Runtime:
                 else:
                     page = json.loads(op["result_json"])
                     message["content"] = dumps(compact_web_view(page))
+                    latest_page = (message, message["content"])
                     pointer = {key: page[key] for key in ("operation_id", "tool", "offset", "returned_chars", "next_offset", "available_chars") if key in page}
                     pointer["read_web_result"] = {"operation_id": page["operation_id"], "offset": page.get("offset", 0),
                                                   "max_chars": max(1, min(6000, page.get("returned_chars", 4000)))}
                 pointer.update(untrusted=True, projection_truncated=True,
                                note="The full successful web observation is saved. Read it with read_web_result; this reference is not a failed request.")
-                # The first exact observation stays at a stable history position.
-                # Later repeats retain their call ID and an explicit pointer to
-                # it, including the offset for a saved page. No unique text is lost.
+                # Keep the first exact preview stable, except that the latest
+                # explicit page read must recover a body even under pressure.
+                # All duplicates retain their call IDs and page offsets.
                 view_key = message["content"]
                 if view_key in seen_views:
                     message["content"] = dumps({**pointer, "duplicate_of_tool_call_id": seen_views[view_key]})
                 else:
                     seen_views[view_key] = message["tool_call_id"]
                 web_messages.append((message, pointer))
+        if latest_page is not None:
+            latest_message, latest_body = latest_page
+            first_id = seen_views[latest_body]
+            for message, pointer in web_messages:
+                if message is latest_message:
+                    message["content"] = latest_body
+                elif message["content"] == latest_body or json.loads(message["content"]).get("duplicate_of_tool_call_id") == first_id:
+                    message["content"] = dumps({**pointer, "duplicate_of_tool_call_id": latest_message["tool_call_id"]})
         dynamic = self.runtime_context(task, tools, policy, known_web_operations=known_web_operations)
         static = {key: dynamic.pop(key) for key in ("workflow_id", "task_id", "current_task_tools", "peers", "saved_web_evidence_scope")}
         context = "\n\n" + TASK_CONTEXT_MARKER + dumps(static)
@@ -445,6 +449,10 @@ class Runtime:
         for message, pointer in web_messages:
             if len(dumps({"messages": prepared, "tools": tools})) <= policy.max_context_chars:
                 break
+            if latest_page is not None and message is latest_page[0]:
+                # Never answer an explicit page read with only a pointer to the
+                # page just requested. If it cannot fit, call_model fails closed.
+                continue
             message["content"] = dumps(pointer)
         return prepared
 
@@ -461,7 +469,12 @@ class Runtime:
 
     async def call_model(self, task, messages, tools, purpose="AGENT"):
         policy = self.policy_for(task)
-        messages = self.model_messages(task, messages, tools, policy)
+        if purpose == "FINAL_REPAIR":
+            from .repair import final_repair_messages
+            tools = []
+            messages = final_repair_messages(messages, self.accessible_artifacts(task))
+        else:
+            messages = self.model_messages(task, messages, tools, policy)
         if len(dumps({"messages": messages, "tools": tools})) > policy.max_context_chars:
             # Deliberately stop rather than corrupt tool call/result pairing or reasoning history.
             raise PlatformError("CONTEXT_LIMIT", "Context limit reached; no unverified automatic compaction")
@@ -524,6 +537,10 @@ class Runtime:
                 break
             grants = json.loads(artifact["grantees_json"])
             candidates = [a for a in candidates if a.id in grants or artifact["task_id"] == task["id"] and artifact["owner"] == a.id]
+        for artifact_id in json.loads(task.get("input_execution_artifacts_json", "[]")):
+            artifact = self.store.one("SELECT * FROM artifacts WHERE id=? AND workflow_id=?", (artifact_id, task["workflow_id"]))
+            grants = json.loads(artifact["execution_grantees_json"]) if artifact else []
+            candidates = [a for a in candidates if a.id in grants]
         if task["owner"]:
             if task["owner"] not in {a.id for a in candidates}:
                 raise PlatformError("NO_CANDIDATE", "Requested agent lacks required capabilities or input artifact access")
@@ -714,6 +731,17 @@ class Runtime:
                 return
             if exc.code == "PROVIDER_TRANSIENT":
                 self.store.retry(task["id"], attempt, exc.code, self.policy_for(task))
+            elif exc.code == "PROVIDER_TRUNCATED":
+                previous = self.store.all("SELECT payload_json FROM events WHERE task_id=? AND type='TaskRetried'", (task["id"],))
+                already_continued = any(json.loads(e["payload_json"]).get("error") == exc.code for e in previous)
+                if not already_continued and fresh["retries"] < self.policy_for(task).max_retries:
+                    self.store.retry(task["id"], attempt, exc.code, self.policy_for(task), feedback=(
+                        "PROVIDER_TRUNCATED: the previous response reached its output cap; no partial response or tool calls were executed. "
+                        "Continue from the saved successful observations in this SAME task. Do not repeat successful tools or republish existing artifacts. "
+                        "Take one bounded action at a time, write compact deliverables, and return concise valid final JSON. "
+                        "Preserve all required checks and report unresolved contradictions; do not cut verification to make the answer fit."))
+                else:
+                    self.store.fail(task["id"], exc.code)
             elif exc.code == "DEADLINE_EXCEEDED":
                 wf = self.store.one("SELECT * FROM workflows WHERE id=?", (task["workflow_id"],))
                 self.store.fail(wf["root_task_id"], "DEADLINE", status="TIMED_OUT")
@@ -726,9 +754,8 @@ class Runtime:
             # No artifacts have been parsed yet. Reporting missing artifacts or
             # rerunning acceptance commands here confuses syntax with task work.
             available = []
-            for artifact in self.store.all("SELECT id,name,task_id,owner,grantees_json FROM artifacts WHERE workflow_id=? ORDER BY created,id", (task["workflow_id"],)):
-                if (artifact["task_id"] == task["id"] and artifact["owner"] == task["owner"]
-                        or task["owner"] in json.loads(artifact["grantees_json"])):
+            for artifact in self.store.all("SELECT id,workflow_id,name,task_id,owner,grantees_json FROM artifacts WHERE workflow_id=? ORDER BY created,id", (task["workflow_id"],)):
+                if artifact_read_allowed(task, artifact):
                     available.append({"artifact_id": artifact["id"], "name": artifact["name"]})
             feedback = (
                 FINAL_FORMAT_ERROR + result.get("format_error", "The final response was not a valid final JSON object") + ". "
@@ -751,9 +778,7 @@ class Runtime:
         invalid_artifact_ids = []
         for aid in result.get("artifact_ids", []):
             artifact = self.store.one("SELECT * FROM artifacts WHERE id=?", (aid,))
-            if not artifact or artifact["workflow_id"] != task["workflow_id"] or (
-                    not (artifact["owner"] == task["owner"] and artifact["task_id"] == task["id"])
-                    and task["owner"] not in json.loads(artifact["grantees_json"])):
+            if not artifact_read_allowed(task, artifact):
                 invalid_artifact_ids.append(aid)
             else:
                 artifacts.append(artifact)
@@ -764,25 +789,72 @@ class Runtime:
                             + ". Remove nonessential inaccessible IDs from final artifact_ids. If required, delegate a WORK task to an authorized owner "
                             "to import and republish with an explicit grant; ask_agent REPLY cannot import or publish. Do not guess IDs or infer grants from a child's summary. "
                             "Accessible artifact metadata: " + dumps(self.accessible_artifacts(task)))
-        for criterion in criteria:
-            kind = criterion["kind"]
-            if kind == "nonempty" and not result.get("summary", "").strip():
-                failures.append("Empty output")
-            elif kind == "contains" and criterion["text"] not in result.get("summary", ""):
-                failures.append(f"Missing required text: {criterion['text']}")
-            elif kind == "artifact" and not any("name" not in criterion or a["name"] == criterion["name"] for a in artifacts):
-                failures.append("Missing required artifact")
-            elif kind == "command":
+        checks = []
+        try:
+            validate_acceptance(criteria)
+        except PlatformError as exc:
+            failures.append(exc.code + ": " + str(exc))
+            criteria = []
+        for index, criterion in enumerate(criteria):
+            if criterion["kind"] == "artifact_reviewed":
+                candidates = artifacts
+                if "artifact_id" in criterion:
+                    artifact = self.store.one("SELECT * FROM artifacts WHERE id=? AND workflow_id=?", (criterion["artifact_id"], task["workflow_id"]))
+                    candidates = [artifact] if artifact_read_allowed(task, artifact) else []
+                reads = [json.loads(e["payload_json"]) for e in self.store.all(
+                    "SELECT payload_json FROM events WHERE task_id=? AND workflow_id=? AND type='ARTIFACT_READ'",
+                    (task["id"], task["workflow_id"]))]
+                checks.append(check_artifact_reviewed(index, criterion, candidates, reads))
+                continue
+            if criterion["kind"] == "artifact_cases":
+                check = {"index": index, "kind": "artifact_cases", "target": "artifact_execution", "status": "failed"}
                 try:
-                    outcome = await self.gateway.sandbox.run(task, criterion["argv"], self.policy_for(task).tool_timeout)
-                    if outcome.get("exit_code") != criterion.get("expect_exit_code", 0):
-                        failures.append("Acceptance command failed")
-                    with self.store.tx() as conn:
-                        self.store.event(conn, task["workflow_id"], task["id"], "AcceptanceCommand", {"argv": criterion["argv"], "result": outcome})
+                    arguments = resolve_case_arguments(criterion, artifacts)
+                    outcome = await self.gateway.verify_artifact_cases(task, arguments)
+                    count, passed, failed = (outcome.get(k) for k in ("tests_run", "passed", "failed"))
+                    valid_counts = all(type(n) is int and n >= 0 for n in (count, passed, failed))
+                    check["observed"] = {k: v for k, v in outcome.items() if k != "case_results"}
+                    if valid_counts and count > 0 and passed == count and failed == 0 and outcome.get("exit_code") == 0:
+                        check["status"] = "passed"
+                    else:
+                        check.update(code="ARTIFACT_CASES_FAILED", remediation="Inspect the black-box case evidence; resolve failed cases or missing execution evidence before claiming acceptance.")
                 except PlatformError as exc:
-                    failures.append(exc.code)
-        if failures:
-            self.store.repair(task["id"], "; ".join(failures), self.policy_for(task))
+                    if exc.code == "STALE_VERIFICATION":
+                        return
+                    check.update(code=exc.code, remediation="Resolve black-box execution validation: " + str(exc))
+                checks.append(check)
+                continue
+            if criterion["kind"] != "command":
+                checks.append(check_text_criterion(index, criterion, result, artifacts))
+                continue
+            try:
+                outcome = await self.gateway.sandbox.run(task, criterion["argv"], self.policy_for(task).tool_timeout)
+                check = check_command(index, criterion, outcome)
+                with self.store.tx() as conn:
+                    if conn.execute("SELECT status FROM tasks WHERE id=?", (task["id"],)).fetchone()[0] != "VERIFYING":
+                        return
+                    self.store.event(conn, task["workflow_id"], task["id"], "AcceptanceCommand", {
+                        "criterion_index": index, "argv": criterion["argv"], "result": outcome,
+                        "status": check["status"], "tests_run": check["observed"]["tests_run"]})
+            except PlatformError as exc:
+                check = {"index": index, "kind": "command", "target": "task_workspace", "status": "failed",
+                         "argv": criterion["argv"], "code": exc.code,
+                         "remediation": "Resolve this command execution error before claiming test validation: " + str(exc)}
+            checks.append(check)
+        failed_checks = [check for check in checks if check["status"] == "failed"]
+        with self.store.tx() as conn:
+            if conn.execute("SELECT status FROM tasks WHERE id=?", (task["id"],)).fetchone()[0] != "VERIFYING":
+                return
+            self.store.event(conn, task["workflow_id"], task["id"], "AcceptanceChecked", {
+                "status": "failed" if failures or failed_checks else "passed", "configured_criteria": len(criteria), "criteria": checks,
+                "output_errors": failures,
+                "note": "These checks establish only the declared predicates, not overall correctness or review independence."})
+        if failures or failed_checks:
+            feedback = {"failures": failed_checks, "output_errors": failures,
+                        "existing_artifacts": [artifact_evidence(a) for a in artifacts],
+                        "passed_criteria": [c["index"] for c in checks if c["status"] == "passed"],
+                        "instruction": "Repair only the failing evidence targets. Preserve successful work. If requirements conflict, explicitly report the conflict; do not invent a resolution or claim all checks pass."}
+            self.store.repair(task["id"], "ACCEPTANCE_FAILED: " + dumps(feedback), self.policy_for(task))
             return
         completed = self.store.complete(task["id"])
         if completed["status"] == "COMPLETED":

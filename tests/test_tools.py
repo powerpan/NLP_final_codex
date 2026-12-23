@@ -279,7 +279,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         parent = self.task()
         reply = self.sibling(parent, kind="REPLY")
         names = {s["function"]["name"] for s in self.gateway.schemas(AGENTS["coder"], "REPLY")}
-        self.assertTrue(names <= {"list_files", "read_file", "search_memory", "search_web", "read_web_result", "git_status"})
+        self.assertTrue(names <= {"list_files", "read_file", "read_artifact", "read_delivery_evidence", "search_memory", "search_web", "read_web_result", "git_status"})
         # An application snapshot claiming WORK does not override persisted REPLY.
         with self.assertRaises(PlatformError) as denied:
             await self.gateway.execute({**reply, "kind": "WORK"}, "write_file", {"path": "a", "content": "x"})

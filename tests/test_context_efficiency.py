@@ -118,6 +118,23 @@ class ContextEfficiencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(seen["operation_id"], dumps(index))
         self.assertIn("https://example.org/article", result[-2]["content"])
 
+    async def test_latest_explicit_reread_keeps_one_body_and_retargets_old_duplicates(self):
+        messages = self.runtime.initial_messages(self.task)
+        source = await self.invoke_messages(messages, "source", "fetch_web", {"url": "https://example.org/article"})
+        arguments = {"operation_id": source["operation_id"], "offset": 0, "max_chars": 1000}
+        for call_id in ("first-read", "second-read", "latest-read"):
+            await self.invoke_messages(messages, call_id, "read_web_result", arguments)
+        original = copy.deepcopy(messages)
+        projected = self.project(messages)
+        observations = {m["tool_call_id"]: json.loads(m["content"]) for m in projected if m["role"] == "tool"}
+        self.assertEqual(observations["latest-read"]["content"], "第一段🙂" * 250)
+        for call_id in ("first-read", "second-read"):
+            self.assertNotIn("content", observations[call_id])
+            self.assertEqual(observations[call_id]["duplicate_of_tool_call_id"], "latest-read")
+            self.assertEqual(observations[call_id]["read_web_result"], arguments)
+        self.assertEqual(_validate_history(projected), set(observations))
+        self.assertEqual(messages, original)
+
     async def test_partial_saved_page_keeps_source_index_and_duplicate_pressure_stays_retrievable(self):
         source = await self.runtime.invoke(self.task, tool("source", "fetch_web", {"url": "https://example.org/article"}))
         partial = self.runtime.initial_messages(self.task)

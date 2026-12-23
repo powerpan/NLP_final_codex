@@ -53,6 +53,40 @@ class EvidenceProjectionTests(unittest.TestCase):
             offset = page["next_offset"]
         self.assertEqual("".join(chunks), op["result_json"])
 
+    def test_partial_search_page_reports_all_saved_results_without_claiming_storage_loss(self):
+        entries = [{"url": f"https://example.com/{i}/" + "u" * 850, "title": f"Source {i}",
+                    "summary": str(i) * 2200, "truncated": False} for i in range(5)]
+        op = operation("search_web", entries=entries)
+        original = op["result_json"]
+        projection = project_web_result(op)
+        self.assertEqual(projection["returned_result_count"], 5)
+        self.assertLess(projection["shown_result_count"], 5)
+        self.assertTrue(projection["projection_truncated"])
+        self.assertFalse(projection["stored_result_truncated"])
+        pieces, offset = [], 0
+        while offset is not None:
+            page = read_web_result(op, offset=offset, max_chars=6000)
+            self.assertEqual(page["returned_result_count"], 5)
+            self.assertFalse(page["stored_result_truncated"])
+            self.assertTrue(page["page_truncated"])
+            self.assertEqual(page["page_truncated"], page["truncated"])
+            self.assertFalse(page["network_request"])
+            pieces.append(page["content"])
+            offset = page["next_offset"]
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual(len(json.loads("".join(pieces))["results"]), 5)
+        self.assertEqual("".join(pieces), original)
+        self.assertEqual(op["result_json"], original)
+
+    def test_complete_page_does_not_hide_provider_adapter_truncation(self):
+        op = operation("search_web", entries=[{"url": "https://example.com/", "summary": "partial", "truncated": True}])
+        page = read_web_result(op, max_chars=6000)
+        self.assertEqual(page["returned_result_count"], 1)
+        self.assertTrue(page["stored_result_truncated"])
+        self.assertFalse(page["page_truncated"])
+        self.assertFalse(page["truncated"])
+        self.assertIsNone(page["next_offset"])
+
     def test_unicode_paging_reassembles_without_loss_or_repeated_characters(self):
         text = "繁體🙂e\u0301\n" * 1234
         op = operation(content=text)

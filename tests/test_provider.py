@@ -69,7 +69,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history, original)
         self.assertFalse(transport.requests[0]["payload"]["stream"])
         self.assertEqual(transport.requests[0]["payload"]["thinking"], {"type": "enabled"})
-        self.assertEqual(transport.requests[0]["payload"]["max_tokens"], 8192)
+        self.assertEqual(transport.requests[0]["payload"]["max_tokens"], 16384)
         self.assertEqual(transport.requests[0]["headers"]["Authorization"], "Bearer " + SECRET)
         completion.message["vendor_extension"]["reasoning_marker"] = "changed"
         self.assertEqual(output["vendor_extension"]["reasoning_marker"], "kept")

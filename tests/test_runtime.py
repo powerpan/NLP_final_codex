@@ -90,7 +90,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         acceptance_runs = []
         async def fixture_run(task, argv, timeout):
             acceptance_runs.append(task["id"])
-            return {"exit_code": 0, "stdout": "fixture", "stderr": ""}
+            return {"exit_code": 0, "stdout": "fixture", "stderr": "Ran 1 test in 0.001s\n"}
         self.sandbox.run = fixture_run
         repair_calls = 0
         artifact_id = None
@@ -207,7 +207,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def fixture_run(task, argv, timeout):
             content = await self.sandbox.read(task, "counter.py")
             acceptance_runs.append(content)
-            return {"exit_code": 0 if content == "fixed" else 1, "stdout": "fixture", "stderr": ""}
+            return {"exit_code": 0 if content == "fixed" else 1, "stdout": "fixture", "stderr": "Ran 1 test in 0.001s\n"}
         self.sandbox.run = fixture_run
         provider = ScriptedProvider([
             calling(tool("initial", "write_file", {"path": "counter.py", "content": "broken"})), final("ready"),
@@ -226,7 +226,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def fixture_run(task, argv, timeout):
             content = await self.sandbox.read(task, "counter.py")
             checks.append(content)
-            return {"exit_code": int(content != "fixed"), "stdout": "fixture", "stderr": ""}
+            return {"exit_code": int(content != "fixed"), "stdout": "fixture", "stderr": "Ran 1 test in 0.001s\n"}
         self.sandbox.run = fixture_run
         provider = ScriptedProvider([
             calling(tool("initial", "write_file", {"path": "counter.py", "content": "broken"})),

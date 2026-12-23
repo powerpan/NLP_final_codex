@@ -542,7 +542,7 @@ class DeepSeekProvider:
         thinking: bool = True,
         reasoning_effort: str = "high",
         timeout: float = 60.0,
-        max_output_tokens: int = 8192,
+        max_output_tokens: int = 16384,
         max_context_chars: int = 120000,
         max_response_bytes: int = 4_000_000,
         transport: Transport | None = None,
@@ -593,7 +593,7 @@ class DeepSeekProvider:
                 "thinking": raw_thinking in {"true", "1", "enabled"},
                 "reasoning_effort": env.get("DEEPSEEK_REASONING_EFFORT", "high"),
                 "timeout": float(env.get("DEEPSEEK_TIMEOUT_SECONDS", "60")),
-                "max_output_tokens": int(env.get("DEEPSEEK_MAX_OUTPUT_TOKENS", "8192")),
+                "max_output_tokens": int(env.get("DEEPSEEK_MAX_OUTPUT_TOKENS", "16384")),
                 "max_context_chars": int(env.get("DEEPSEEK_MAX_CONTEXT_CHARS", "120000")),
                 "max_response_bytes": int(env.get("DEEPSEEK_MAX_RESPONSE_BYTES", "4000000")),
             }
@@ -624,9 +624,9 @@ class DeepSeekProvider:
             "stream": True,
             "stream_options": {"include_usage": True},
             "max_tokens": min(self.max_output_tokens, max_output_tokens) if max_output_tokens is not None else self.max_output_tokens,
-            "thinking": {"type": "enabled" if self.thinking else "disabled"},
+            "thinking": {"type": "enabled" if self.thinking and purpose != "FINAL_REPAIR" else "disabled"},
         }
-        if self.thinking:
+        if self.thinking and purpose != "FINAL_REPAIR":
             payload["reasoning_effort"] = self.reasoning_effort
         if tools:
             payload["tools"] = copy.deepcopy(tools)
@@ -731,9 +731,9 @@ class DeepSeekProvider:
             "messages": copy.deepcopy(messages),
             "stream": False,
             "max_tokens": min(self.max_output_tokens, max_output_tokens) if max_output_tokens is not None else self.max_output_tokens,
-            "thinking": {"type": "enabled" if self.thinking else "disabled"},
+            "thinking": {"type": "enabled" if self.thinking and purpose != "FINAL_REPAIR" else "disabled"},
         }
-        if self.thinking:
+        if self.thinking and purpose != "FINAL_REPAIR":
             payload["reasoning_effort"] = self.reasoning_effort
         if tools:
             payload["tools"] = copy.deepcopy(tools)

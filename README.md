@@ -30,6 +30,8 @@ zsh scripts/terminal.zsh --db data/terminal-live.sqlite
 
 已針對重複上下文與低快取命中率調整請求組織，保留完整工具推理與可讀證據。用量拆解、修改與驗證口徑見 [Token 用量分析](docs/TOKEN_EFFICIENCY_2026-10-19.md)；`scripts/audit_token_usage.py` 可唯讀分析本機執行紀錄，不呼叫模型。
 
+後續的[驗收與協作恢復修復](docs/RELIABILITY_2026-10-20.md)加入文件正文驗收、planner 交付物核對、執行專用黑箱審核、截斷續跑和明確的失敗恢復顯示。
+
 ## 先跑離線示範
 
 在解壓後的專案目錄執行：

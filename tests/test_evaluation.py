@@ -218,7 +218,7 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
             self.store.route(wf["root_task_id"], "researcher")
             task = self.store.claim(wf["root_task_id"])
             with self.store.tx() as conn:
-                conn.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?)", ("unauthorized", wf["id"], "different-task", "coder", "note.txt", SHA, "text/plain", CONTENT.encode(), "[]", time.time()))
+                conn.execute("INSERT INTO artifacts(id,workflow_id,task_id,owner,name,sha256,media_type,content,grantees_json,created) VALUES(?,?,?,?,?,?,?,?,?,?)", ("unauthorized", wf["id"], "different-task", "coder", "note.txt", SHA, "text/plain", CONTENT.encode(), "[]", time.time()))
             self.store.verify(task["id"], task["active_attempt_id"], {"summary": "contract delivered", "artifact_ids": ["unauthorized"]})
             self.store.complete(task["id"])
         with patch("maplatform.evaluation.Runtime.run_until_idle", new=tamper_then_idle), patch.object(self.store, "one", side_effect=guarded_read):

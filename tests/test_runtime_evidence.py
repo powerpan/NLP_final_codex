@@ -111,7 +111,7 @@ class RuntimeEvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_read_pages_become_recoverable_references_under_pressure(self):
         # Leave space for the current page alongside both WORK/REPLY capability
         # menus; six pages still exceed this intentionally small context limit.
-        self.policy = Policy(max_context_chars=28000)
+        self.policy = Policy(max_context_chars=38000)
         wf = self.workflow()
         step = 0
         original_id = None
@@ -203,7 +203,7 @@ class RuntimeEvidenceTests(unittest.IsolatedAsyncioTestCase):
         spec = next(s for s in COORDINATION if s["function"]["name"] == "delegate_task")
         shapes = spec["function"]["parameters"]["properties"]["acceptance"]["items"]["oneOf"]
         by_kind = {s["properties"]["kind"]["enum"][0]: s for s in shapes}
-        self.assertEqual(set(by_kind), {"nonempty", "contains", "artifact", "command"})
+        self.assertEqual(set(by_kind), {"nonempty", "contains", "summary_contains", "artifact", "artifact_contains", "artifact_reviewed", "artifact_cases", "command"})
         self.assertEqual(by_kind["contains"]["required"], ["kind", "text"])
         self.assertNotIn("note", by_kind["contains"]["properties"])
         self.assertIn("argv", by_kind["command"]["required"])
@@ -292,9 +292,9 @@ class RuntimeEvidenceTests(unittest.IsolatedAsyncioTestCase):
         with self.store.tx() as conn:
             for i in range(40):
                 aid = "artifact_" + str(i).zfill(32)
-                conn.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?)", (aid, wf["id"], task["id"], "planner", "long-name-" + "a" * 400,
+                conn.execute("INSERT INTO artifacts(id,workflow_id,task_id,owner,name,sha256,media_type,content,grantees_json,created) VALUES(?,?,?,?,?,?,?,?,?,?)", (aid, wf["id"], task["id"], "planner", "long-name-" + "a" * 400,
                              hashlib.sha256(b"x").hexdigest(), "text/plain", b"x", "[]", i))
-            conn.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?)", ("artifact_other", other["id"], other["root_task_id"], "planner", "OTHER_PRIVATE_NAME",
+            conn.execute("INSERT INTO artifacts(id,workflow_id,task_id,owner,name,sha256,media_type,content,grantees_json,created) VALUES(?,?,?,?,?,?,?,?,?,?)", ("artifact_other", other["id"], other["root_task_id"], "planner", "OTHER_PRIVATE_NAME",
                          hashlib.sha256(b"x").hexdigest(), "text/plain", b"x", '["planner"]', 100))
         catalog = Runtime(self.store, None, self.gateway, self.policy).accessible_artifacts(task)
         self.assertEqual(catalog["total_authorized"], 40)

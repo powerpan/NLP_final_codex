@@ -337,8 +337,8 @@ class StoreTests(unittest.TestCase):
         task = self.start(owner="coder")
         other = self.start(owner="coder")
         with self.store.tx() as conn:
-            conn.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?)", ("private", task["workflow_id"], task["id"], "coder", "x", "hash", "text/plain", b"x", "[]", 0))
-            conn.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?,?,?,?)", ("other_task", task["workflow_id"], other["id"], "coder", "x", "hash", "text/plain", b"x", "[]", 0))
+            conn.execute("INSERT INTO artifacts(id,workflow_id,task_id,owner,name,sha256,media_type,content,grantees_json,created) VALUES(?,?,?,?,?,?,?,?,?,?)", ("private", task["workflow_id"], task["id"], "coder", "x", "hash", "text/plain", b"x", "[]", 0))
+            conn.execute("INSERT INTO artifacts(id,workflow_id,task_id,owner,name,sha256,media_type,content,grantees_json,created) VALUES(?,?,?,?,?,?,?,?,?,?)", ("other_task", task["workflow_id"], other["id"], "coder", "x", "hash", "text/plain", b"x", "[]", 0))
         denied = self.child(task, input_artifact_ids=["private"])
         self.assertEqual(json.loads(denied["result_json"])["error"]["code"], "ARTIFACT_FORBIDDEN")
         denied = self.child(task, "different-task", input_artifact_ids=["other_task"])

@@ -372,7 +372,7 @@ async def interactive(args, store):
     policy = Policy(deadline_seconds=args.deadline, max_calls=args.max_calls, max_tasks=args.max_tasks,
                     max_web_requests=args.max_web_requests, max_depth=args.max_depth, max_children=args.max_children,
                     tool_timeout=args.tool_timeout,
-                    max_output_tokens=getattr(provider, "max_output_tokens", 8192),
+                    max_output_tokens=getattr(provider, "max_output_tokens", 16384),
                     max_context_chars=getattr(provider, "max_context_chars", 120000))
     try:
         gateway = ToolGateway(store, sandbox, policy, search=search, git=git)

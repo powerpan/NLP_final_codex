@@ -135,11 +135,19 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=10000")
         self.conn.execute("PRAGMA journal_mode=WAL")
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2):
+        if version not in (0, 1, 2, 3):
             self.conn.close()
             raise _error("SCHEMA_VERSION", "Unsupported database schema version")
         self.conn.executescript(_SCHEMA)
-        self.conn.execute("PRAGMA user_version=2")
+        # Additive migration preserves existing read grants; execution grants
+        # never imply permission to read implementation bytes.
+        with self.tx() as conn:
+            for table, column in (("artifacts", "execution_grantees_json"),
+                                  ("tasks", "input_execution_artifacts_json")):
+                columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]'")
+            conn.execute("PRAGMA user_version=3")
 
     @contextmanager
     def tx(self):
@@ -208,7 +216,7 @@ class Store:
             self._active(self.conn, task_id, attempt_id)
 
     def _insert_task(self, conn, task_id, workflow_id, goal, owner, required, acceptance,
-                     *, parent=None, kind="WORK", inputs=(), conversation=None):
+                     *, parent=None, kind="WORK", inputs=(), execution_inputs=(), conversation=None):
         now = time.time()
         conn.execute("""INSERT INTO tasks(id,workflow_id,parent_id,kind,owner,goal,required_json,
           input_artifacts_json,acceptance_json,status,next_kind,depth,created,updated,conversation_id)
@@ -217,6 +225,8 @@ class Store:
                       dumps(required), dumps(inputs), dumps(acceptance), parent["depth"] + 1 if parent else 0,
                       now, now, conversation))
         self.event(conn, workflow_id, task_id, "TaskCreated", {"kind": kind, "parent_id": parent["id"] if parent else None})
+        if execution_inputs:
+            conn.execute("UPDATE tasks SET input_execution_artifacts_json=? WHERE id=?", (dumps(execution_inputs), task_id))
 
     def _check_owner(self, owner, required):
         if not isinstance(owner, str) or owner not in AGENTS:
@@ -269,6 +279,10 @@ class Store:
                         artifact["task_id"] == task_id and artifact["owner"] == owner
                         or owner in json.loads(artifact["grantees_json"])):
                     raise _error("ARTIFACT_FORBIDDEN", "Assigned agent cannot read an input artifact")
+            for artifact_id in json.loads(task["input_execution_artifacts_json"]):
+                artifact = conn.execute("SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
+                if artifact is None or artifact["workflow_id"] != task["workflow_id"] or owner not in json.loads(artifact["execution_grantees_json"]):
+                    raise _error("ARTIFACT_FORBIDDEN", "Assigned agent lacks execution permission for an input artifact")
             conn.execute("UPDATE tasks SET owner=?,status='READY',next_kind='FIRST',updated=? WHERE id=?",
                          (owner, time.time(), task_id))
             self.event(conn, task["workflow_id"], task_id, "TaskRouted", {"owner": owner})
@@ -385,7 +399,7 @@ class Store:
         if kind not in ("CHILD_TASK", "AGENT_REPLY", "HUMAN_CLARIFY", "HUMAN_APPROVAL"):
             raise _error("INVALID_ARGUMENT", "Unknown deferred tool kind")
         allowed = {
-            "CHILD_TASK": {"goal", "required_capabilities", "target_agent", "input_artifact_ids", "acceptance"},
+            "CHILD_TASK": {"goal", "required_capabilities", "target_agent", "input_artifact_ids", "input_execution_artifact_ids", "supersedes_task_id", "acceptance"},
             "AGENT_REPLY": {"target_agent", "question"},
             "HUMAN_CLARIFY": {"question"},
             "HUMAN_APPROVAL": {"tool_name", "arguments"},
@@ -419,6 +433,15 @@ class Store:
             goal = _text(args.get("goal"), "goal")
             required = _strings(args.get("required_capabilities", []), "required_capabilities")
             inputs = _strings(args.get("input_artifact_ids", []), "input_artifact_ids")
+            execution_inputs = _strings(args.get("input_execution_artifact_ids", []), "input_execution_artifact_ids")
+            supersedes = args.get("supersedes_task_id")
+            if supersedes is not None:
+                previous = self._task(conn, _text(supersedes, "supersedes_task_id", 256))
+                if previous["workflow_id"] != wf["id"] or previous["parent_id"] != task["id"] or previous["status"] not in ("FAILED", "TIMED_OUT"):
+                    raise _error("INVALID_REPLACEMENT", "Only a failed or timed-out direct child in this workflow may be replaced")
+                linked = conn.execute("SELECT payload_json FROM events WHERE workflow_id=? AND type='TaskSuperseded'", (wf["id"],)).fetchall()
+                if any(json.loads(row[0])["superseded_task_id"] == supersedes for row in linked):
+                    raise _error("INVALID_REPLACEMENT", "This child already has a replacement; replace its failed successor instead")
             acceptance = args.get("acceptance", [])
             if not isinstance(acceptance, list):
                 raise _error("INVALID_ARGUMENT", "acceptance must be a list")
@@ -435,7 +458,18 @@ class Store:
                     raise _error("ARTIFACT_FORBIDDEN", "Input artifact is not accessible to the delegating agent")
                 if owner is not None and owner not in json.loads(artifact["grantees_json"]):
                     raise _error("ARTIFACT_FORBIDDEN", "Input artifact has not been granted to the target agent")
-            self._insert_task(conn, new_task_id, wf["id"], goal, owner, required, acceptance, parent=task, inputs=inputs)
+            for artifact_id in execution_inputs:
+                artifact = conn.execute("SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
+                if artifact is None or artifact["workflow_id"] != wf["id"] or not (
+                        artifact["task_id"] == task["id"] and artifact["owner"] == task["owner"]
+                        or task["owner"] in json.loads(artifact["grantees_json"])
+                        or task["owner"] in json.loads(artifact["execution_grantees_json"])):
+                    raise _error("ARTIFACT_FORBIDDEN", "Execution input is not accessible to the delegating agent")
+                if owner is not None and owner not in json.loads(artifact["execution_grantees_json"]):
+                    raise _error("ARTIFACT_FORBIDDEN", "Execution input has not been granted to the target agent")
+            self._insert_task(conn, new_task_id, wf["id"], goal, owner, required, acceptance, parent=task, inputs=inputs, execution_inputs=execution_inputs)
+            if supersedes is not None:
+                self.event(conn, wf["id"], new_task_id, "TaskSuperseded", {"superseded_task_id": supersedes, "replacement_task_id": new_task_id})
         else:
             target = args.get("target_agent")
             self._check_owner(target, ())
@@ -650,7 +684,7 @@ class Store:
                 self.event(conn, wf["id"], task_id, "RepairRequested", {"feedback": str(feedback)})
             return self._task(conn, task_id)
 
-    def retry(self, task_id, attempt_id, error, policy):
+    def retry(self, task_id, attempt_id, error, policy, *, feedback=None):
         with self.tx() as conn:
             task, wf = self._active(conn, task_id, attempt_id)
             self._finish_attempt(conn, task, "ABANDONED")
@@ -660,6 +694,11 @@ class Store:
                 conn.execute("UPDATE tasks SET status='READY',next_kind='RETRY',retries=retries+1,error=?,updated=? WHERE id=?", (str(error), time.time(), task_id))
                 conn.execute("UPDATE operations SET status='UNKNOWN',error=COALESCE(error,'ATTEMPT_ABANDONED') WHERE attempt_id=? AND status='RUNNING'", (attempt_id,))
                 self.event(conn, wf["id"], task_id, "TaskRetried", {"error": str(error)})
+                if feedback:
+                    saved = conn.execute("SELECT messages_json FROM snapshots WHERE task_id=?", (task_id,)).fetchone()
+                    messages = json.loads(saved[0]) if saved else []
+                    messages.append({"role": "user", "content": str(feedback)})
+                    conn.execute("INSERT INTO snapshots VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET messages_json=excluded.messages_json", (task_id, dumps(messages)))
             return self._task(conn, task_id)
 
     def recover(self, policy, workflow_ids=None):

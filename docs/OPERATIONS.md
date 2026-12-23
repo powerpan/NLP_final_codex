@@ -58,7 +58,7 @@ python -m maplatform --db data/evaluation.sqlite evaluate examples/evaluation_ca
 
 `run`、`chat`、`evaluate` 支援 `--max-calls`、`--max-tasks`、`--max-web-requests`、`--deadline`，均以單個 workflow 計算；多案例套件及群聊會建立多個 workflow。模型呼叫上限包含競標和重試，網頁上限保守計入失敗及結果未知的已預留嘗試。同 workflow 成功的相同網頁請求可重用，會記錄新 call binding／重用事件，不再發送網路請求；分頁讀取保存證據也不消耗網頁次數。
 
-`--tool-timeout` 設定 1–120 秒，預設 20 秒，會保存於 workflow；DeepSeek Search／Fetch 和沙箱都依這個限制執行。`DEEPSEEK_MAX_OUTPUT_TOKENS` 預設 8,192，`DEEPSEEK_MAX_CONTEXT_CHARS` 預設 120,000，在新工作流建立時保存；恢復後不會因環境變數調高而放大已保存的上限。模型 Provider 當前配置較低時仍會套用較低值。thinking 占輸出預算，截斷回應不會被當成可執行工具呼叫。
+`--tool-timeout` 設定 1–120 秒，預設 20 秒，會保存於 workflow；DeepSeek Search／Fetch 和沙箱都依這個限制執行。`DEEPSEEK_MAX_OUTPUT_TOKENS` 預設 16,384，`DEEPSEEK_MAX_CONTEXT_CHARS` 預設 120,000，在新工作流建立時保存；恢復後不會因環境變數調高而放大已保存的上限。模型 Provider 當前配置較低時仍會套用較低值。thinking 占輸出預算，截斷回應不會被當成可執行工具呼叫。
 
 評測報告會在任何模型請求前以新檔方式建立，拒絕覆寫資料庫、suite 或既有報告。若中途停止，佔位報告標為 `NOT_FINISHED`，應先查看資料庫狀態。events 匯出也要求使用新路徑。工作流／案例失敗或仍在等待時，執行命令返回退出碼 1。
 
